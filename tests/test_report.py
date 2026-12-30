@@ -147,3 +147,43 @@ def test_build_report_accepts_file_path(tmp_path):
     report = build_report(results_path, quality_bar=0.5)
 
     assert report["models"]["openrouter:openai/gpt-4o-mini"]["total_tests"] == 1
+
+
+def test_missing_cost_cannot_beat_a_priced_model():
+    missing = _result("unpriced", True, "fixture")
+    del missing["cost"]
+    priced = _result("priced", True, "fixture", cost=None)
+    priced["response"] = {"cost": 0.002}
+    report = build_report(_promptfoo_output([missing, priced]))
+
+    assert report["models"]["unpriced"]["cost_evidence"] == "unknown"
+    assert report["models"]["unpriced"]["total_cost"] is None
+    assert report["recommendation"]["model"] == "priced"
+    assert "incomplete cost" in report["recommendation"]["reason"]
+    table = render_markdown(report)
+    assert "| unknown |" in table
+    assert table.index("| priced |") < table.index("| unpriced |")
+
+
+def test_partial_cost_is_not_a_comparable_total():
+    rows = [_result("mixed", True, "fixture", cost=c) for c in (0.001, None)]
+    report = build_report(_promptfoo_output(rows))
+    stats = report["models"]["mixed"]
+
+    assert stats["cost_evidence"] == "partial"
+    assert stats["cost_known_count"] == stats["cost_unknown_count"] == 1
+    assert stats["total_cost"] is None
+    assert report["recommendation"]["model"] is None
+    assert not report["recommendation"]["qualifies"]
+    assert "complete cost" in report["recommendation"]["reason"]
+    assert "| unknown |" in render_markdown(report)
+
+
+def test_explicit_zero_is_measured_and_takes_precedence_over_response():
+    free = _result("free", True, "fixture", cost=0)
+    free["response"] = {"cost": 0.003}
+    report = build_report(_promptfoo_output([free, _result("paid", True, "fixture")]))
+
+    assert report["models"]["free"]["cost_evidence"] == "measured"
+    assert report["recommendation"]["model"] == "free"
+    assert "| 0.000000 |" in render_markdown(report)

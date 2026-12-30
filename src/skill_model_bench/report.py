@@ -83,11 +83,11 @@ def _passed(result: Dict[str, Any]) -> bool:
     return bool(grading_result.get("pass", False))
 
 
-def _cost(result: Dict[str, Any]) -> float:
+def _cost(result: Dict[str, Any]) -> Optional[float]:
     if "cost" in result and result["cost"] is not None:
         return float(result["cost"])
     response = result.get("response") or {}
-    return float(response.get("cost") or 0.0)
+    return float(response["cost"]) if response.get("cost") is not None else None
 
 
 def _latency_ms(result: Dict[str, Any]) -> float:
@@ -114,9 +114,9 @@ def build_report(
 
     Returns:
         A JSON-serializable dict with per-model stats (pass rate, total
-        cost, average latency, fixture/judge evidence split) and a
-        recommendation for the cheapest model clearing the bar, or an
-        explicit "no qualifying model" result if none does.
+        cost or None if any result lacks a cost, average latency,
+        fixture/judge evidence split). The recommendation compares only
+        fully priced models that clear the quality bar.
     """
     raw = _load_raw(source)
     results = _iter_results(raw)
@@ -130,6 +130,7 @@ def build_report(
                 "total_tests": 0,
                 "passed_tests": 0,
                 "total_cost": 0.0,
+                "cost_known_count": 0,
                 "total_latency_ms": 0.0,
                 "fixture_count": 0,
                 "judge_count": 0,
@@ -139,7 +140,10 @@ def build_report(
         bucket["total_tests"] += 1
         if _passed(result):
             bucket["passed_tests"] += 1
-        bucket["total_cost"] += _cost(result)
+        cost = _cost(result)
+        if cost is not None:
+            bucket["total_cost"] += cost
+            bucket["cost_known_count"] += 1
         bucket["total_latency_ms"] += _latency_ms(result)
 
         ground_truth = _ground_truth(result)
@@ -174,11 +178,19 @@ def build_report(
         else:
             evidence = "unlabeled"
 
+        known = bucket["cost_known_count"]
+        missing = total_tests - known
+        cost_evidence = "measured"
+        if missing:
+            cost_evidence = "partial" if known else "unknown"
         models[model] = {
             "total_tests": total_tests,
             "passed_tests": bucket["passed_tests"],
             "pass_rate": pass_rate,
-            "total_cost": bucket["total_cost"],
+            "total_cost": None if missing else bucket["total_cost"],
+            "cost_known_count": known,
+            "cost_unknown_count": missing,
+            "cost_evidence": cost_evidence,
             "avg_latency_ms": avg_latency_ms,
             "fixture_count": fixture_count,
             "judge_count": judge_count,
@@ -216,14 +228,23 @@ def _recommend(models: Dict[str, Any], quality_bar: float) -> Dict[str, Any]:
             ),
         }
 
-    qualifying.sort(key=lambda item: item[1]["total_cost"])
-    cheapest_model, cheapest_stats = qualifying[0]
+    priced = [item for item in qualifying if item[1]["total_cost"] is not None]
+    if not priced:
+        return {
+            "model": None,
+            "qualifies": False,
+            "reason": "No model clearing the quality bar had complete cost data.",
+        }
+
+    cheapest_model, cheapest_stats = min(priced, key=lambda item: item[1]["total_cost"])
 
     reason = (
         f"{cheapest_model} is the cheapest model clearing the {quality_bar:.0%} "
         f"quality bar (pass rate {cheapest_stats['pass_rate']:.0%}, "
         f"total cost {cheapest_stats['total_cost']:.6f})."
     )
+    if len(priced) != len(qualifying):
+        reason += " Models with incomplete cost data were excluded from the comparison."
     if cheapest_stats["evidence"] == "judge_only":
         reason += (
             " Note: this model's pass rate is judge-scored only (no fixtures "
@@ -262,13 +283,16 @@ def render_markdown(report: Dict[str, Any]) -> str:
     lines.append("|---|---|---|---|---|")
 
     for model, stats in sorted(
-        report["models"].items(), key=lambda item: item[1]["total_cost"]
+        report["models"].items(),
+        key=lambda item: (item[1]["total_cost"] is None, item[1]["total_cost"]),
     ):
+        cost = stats["total_cost"]
+        cost_label = "unknown" if cost is None else f"{cost:.6f}"
         lines.append(
             f"| {model} | {stats['pass_rate']:.0%} "
             f"({stats['passed_tests']}/{stats['total_tests']}) | "
             f"{_evidence_label(stats)} | "
-            f"{stats['total_cost']:.6f} | {stats['avg_latency_ms']:.1f} |"
+            f"{cost_label} | {stats['avg_latency_ms']:.1f} |"
         )
 
     lines.append("")
